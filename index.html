@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"/>
+<title>几何画板 · 交互版</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #eef1f4; color: #1f2933;
+    font-family: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif; }
+  body { display: flex; flex-direction: column; touch-action: none; }
+  header { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: #fff;
+    border-bottom: 1px solid #d5dbe1; flex: 0 0 auto; }
+  header .tabs { display: flex; gap: 6px; flex: 1 1 auto; min-width: 0; }
+  button { font: inherit; }
+  .tab, #reset { border: 1px solid #c5ced6; background: #f7f8fa; border-radius: 6px;
+    padding: 6px 12px; font-size: 15px; cursor: pointer; color: #20242a; }
+  .tab.active { background: #1f4e79; border-color: #1f4e79; color: #fff; }
+  #reset { margin-left: auto; }
+  #stage { position: relative; flex: 1 1 auto; min-height: 0; background: #fff; touch-action: none; }
+  svg { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .gsp-btn { cursor: pointer; }
+  .gsp-btn rect { fill: #e7e9ed; stroke: #5e6672; stroke-width: 1; }
+  .gsp-btn.active rect { fill: #d6e4f5; stroke: #1f4e79; }
+  .gsp-btn text { font-family: sans-serif; font-size: 14px; fill: #20242a; pointer-events: none; }
+  .grab { cursor: grab; }
+  .grabbing { cursor: grabbing; }
+  .hint { position: absolute; left: 10px; bottom: 8px; font-size: 12px; color: #6b7280;
+    pointer-events: none; background: rgba(255,255,255,.75); padding: 2px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="tabs">
+    <button class="tab active" id="tab1" type="button">第 1 页</button>
+    <button class="tab" id="tab2" type="button">限时14选做题</button>
+  </div>
+  <button id="reset" type="button">重置</button>
+</header>
+<div id="stage">
+  <svg id="sketch" viewBox="0 0 1024 768" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div class="hint" id="hint">拖动红点可改变图形</div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var SVGNS = "http://www.w3.org/2000/svg";
+  var svg = document.getElementById("sketch");
+  var page = 1;
+
+  var P1 = {
+    ox: 512, oy: 384, r: 330,
+    aCos: 0.9999074731874623, aSin: 0.01360312698846263,
+    cCos: 0.5107071201866484, cSin: 0.8597547542123046,
+    showHidden: false
+  };
+  var P2 = {
+    mx: 62, my: 558.1257,
+    nx: 962, ny: 559.55194,
+    tO: 0.3723308603030926,
+    tR: -0.01752804135000327,
+    dCos: 0.2590018589209324, dSin: 0.9658768229311134,
+    cCos: 0.9999901214578459, cSin: -0.004444883206853891,
+    showCircle: false,
+    animD: false,
+    animC: false
+  };
+  var INIT1 = JSON.parse(JSON.stringify(P1));
+  var INIT2 = JSON.parse(JSON.stringify(P2));
+
+  var SCALE1 = 330 / Math.hypot(190, 114);
+  var SCALE2 = 1.4263074483250577;
+
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  function hypot(x, y) { return Math.hypot(x, y); }
+  function deg(r) { return r * 180 / Math.PI; }
+  function rad(d) { return d * Math.PI / 180; }
+
+  function onCircle(cx, cy, r, cos, sin) {
+    return { x: cx + r * cos, y: cy - r * sin };
+  }
+  function unitFrom(cx, cy, p) {
+    var dx = p.x - cx, dy = p.y - cy;
+    var L = hypot(dx, dy) || 1;
+    return { cos: dx / L, sin: -dy / L };
+  }
+  // Positive degrees rotate counterclockwise on screen (mathematical positive).
+  // Screen y increases downward.
+  function rotate(p, c, degrees) {
+    var th = rad(degrees);
+    var dx = p.x - c.x, dy = p.y - c.y;
+    var cs = Math.cos(th), sn = Math.sin(th);
+    return {
+      x: c.x + dx * cs + dy * sn,
+      y: c.y - dx * sn + dy * cs
+    };
+  }
+  function smallerAngle(p, v, q) {
+    var a1 = Math.atan2(p.y - v.y, p.x - v.x);
+    var a2 = Math.atan2(q.y - v.y, q.x - v.x);
+    var d = Math.abs(a1 - a2);
+    if (d > Math.PI) d = 2 * Math.PI - d;
+    return deg(d);
+  }
+  function fmt(n) { return n.toFixed(2); }
+
+  function el(name, attrs, parent) {
+    var node = document.createElementNS(SVGNS, name);
+    if (attrs) Object.keys(attrs).forEach(function (k) { node.setAttribute(k, attrs[k]); });
+    (parent || svg).appendChild(node);
+    return node;
+  }
+  function clear() { while (svg.firstChild) svg.removeChild(svg.firstChild); }
+
+  function line(x1, y1, x2, y2, color, width, dashed) {
+    var a = { x1: x1, y1: y1, x2: x2, y2: y2, stroke: color, "stroke-width": width, fill: "none" };
+    if (dashed) a["stroke-dasharray"] = "9 6";
+    return el("line", a);
+  }
+  function circleStroke(cx, cy, r, color, width) {
+    return el("circle", { cx: cx, cy: cy, r: r, fill: "none", stroke: color, "stroke-width": width });
+  }
+  function dot(x, y, r, color, grab) {
+    var c = el("circle", { cx: x, cy: y, r: r, fill: color });
+    if (grab) c.setAttribute("class", "grab");
+    return c;
+  }
+  function label(text, x, y, opt) {
+    opt = opt || {};
+    var t = el("text", {
+      x: x, y: y,
+      "font-family": opt.family || "Times New Roman",
+      "font-size": opt.size || 24,
+      "font-weight": opt.weight || "bold",
+      fill: "#232323",
+      "text-anchor": opt.anchor || "start"
+    });
+    t.textContent = text;
+    return t;
+  }
+  function pointLabel(text, px, py, ox, oy) {
+    // Label offset is the top-left of the label box; baseline is about 0.85 em below.
+    return label(text, px + ox, py + oy + 24 * 0.85);
+  }
+
+  function clipRay(ox, oy, px, py) {
+    var dx = px - ox, dy = py - oy;
+    if (hypot(dx, dy) < 1e-9) return null;
+    var ts = [];
+    if (dx > 1e-12) ts.push((1024 - ox) / dx);
+    if (dx < -1e-12) ts.push((0 - ox) / dx);
+    if (dy > 1e-12) ts.push((768 - oy) / dy);
+    if (dy < -1e-12) ts.push((0 - oy) / dy);
+    var t = Infinity;
+    for (var i = 0; i < ts.length; i++) if (ts[i] > 0 && ts[i] < t) t = ts[i];
+    if (!isFinite(t)) return null;
+    return { x: ox + dx * t, y: oy + dy * t };
+  }
+  function clipLine(ax, ay, bx, by) {
+    var dx = bx - ax, dy = by - ay;
+    if (hypot(dx, dy) < 1e-9) return null;
+    var t0 = -Infinity, t1 = Infinity;
+    function clip(p, q) {
+      if (Math.abs(p) < 1e-12) return q >= 0;
+      var r = q / p;
+      if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+      else { if (r < t0) return false; if (r < t1) t1 = r; }
+      return true;
+    }
+    if (!clip(-dx, ax - 0)) return null;
+    if (!clip(dx, 1024 - ax)) return null;
+    if (!clip(-dy, ay - 0)) return null;
+    if (!clip(dy, 768 - ay)) return null;
+    return { x1: ax + dx * t0, y1: ay + dy * t0, x2: ax + dx * t1, y2: ay + dy * t1 };
+  }
+
+  function angleMarker(first, vertex, last, opt) {
+    var ax = first.x - vertex.x, ay = first.y - vertex.y;
+    var bx = last.x - vertex.x, by = last.y - vertex.y;
+    var al = hypot(ax, ay), bl = hypot(bx, by);
+    if (al < 1e-9 || bl < 1e-9) return null;
+    ax /= al; ay /= al; bx /= bl; by /= bl;
+    var start = Math.atan2(ay, ax);
+    var signed = Math.atan2(ax * by - ay * bx, ax * bx + ay * by);
+    var sweep = (signed + Math.PI) % (2 * Math.PI);
+    if (sweep < 0) sweep += 2 * Math.PI;
+    sweep -= Math.PI;
+    if (Math.abs(sweep) <= 1e-9) return { anchor: { x: vertex.x, y: vertex.y } };
+    var scale = opt.scale;
+    var radius = 24 * scale;
+    var square = Math.abs(Math.abs(sweep) - Math.PI / 2) < 1e-9;
+    var path = [];
+    if (square) {
+      var side = 24 / Math.SQRT2 * scale;
+      path = [
+        { x: vertex.x + ax * side, y: vertex.y + ay * side },
+        { x: vertex.x + (ax + bx) * side, y: vertex.y + (ay + by) * side },
+        { x: vertex.x + bx * side, y: vertex.y + by * side }
+      ];
+    } else {
+      var samples = Math.max(2, Math.ceil(Math.abs(sweep) * 24));
+      for (var i = 0; i <= samples; i++) {
+        var ang = start + sweep * i / samples;
+        path.push({ x: vertex.x + radius * Math.cos(ang), y: vertex.y + radius * Math.sin(ang) });
+      }
+    }
+    var sector = [vertex].concat(path);
+    el("polygon", {
+      points: sector.map(function (p) { return p.x + "," + p.y; }).join(" "),
+      fill: opt.color, "fill-opacity": 0.24998855573357748, stroke: "none"
+    });
+    el("polyline", {
+      points: path.map(function (p) { return p.x + "," + p.y; }).join(" "),
+      fill: "none", stroke: opt.color, "stroke-width": opt.width || 2
+    });
+    if (opt.arrow) {
+      var tip = path[path.length - 1];
+      var tx, ty;
+      if (square) { tx = -ax; ty = -ay; }
+      else {
+        var sg = sweep < 0 ? -1 : 1;
+        tx = -by * sg; ty = bx * sg;
+      }
+      var a1 = { x: tip.x - tx * 6 - ty * 3, y: tip.y - ty * 6 + tx * 3 };
+      var a2 = { x: tip.x - tx * 6 + ty * 3, y: tip.y - ty * 6 - tx * 3 };
+      // Arrow size in the exporter is in document units, then scaled.
+      a1 = { x: tip.x - (tx * 6 + ty * 3) * scale, y: tip.y - (ty * 6 - tx * 3) * scale };
+      a2 = { x: tip.x - (tx * 6 - ty * 3) * scale, y: tip.y - (ty * 6 + tx * 3) * scale };
+      el("polygon", {
+        points: tip.x + "," + tip.y + " " + a1.x + "," + a1.y + " " + a2.x + "," + a2.y,
+        fill: opt.color, stroke: "none"
+      });
+    }
+    var labelRadius = 24 * (3 * (opt.labelParam == null ? 0 : opt.labelParam) - 1) * scale;
+    var mid = start + sweep / 2;
+    return {
+      anchor: {
+        x: vertex.x + labelRadius * Math.cos(mid),
+        y: vertex.y + labelRadius * Math.sin(mid)
+      }
+    };
+  }
+
+  function button(x, y, w, text, id, active) {
+    var g = el("g", { class: "gsp-btn" + (active ? " active" : ""), "data-btn": id });
+    el("rect", { x: x, y: y, width: w, height: 20, rx: 3 }, g);
+    var t = el("text", { x: x + 5, y: y + 15 }, g);
+    t.textContent = text;
+    return g;
+  }
+
+  function page1Geom() {
+    var O = { x: P1.ox, y: P1.oy };
+    var A = onCircle(O.x, O.y, P1.r, P1.aCos, P1.aSin);
+    var C = onCircle(O.x, O.y, P1.r, P1.cCos, P1.cSin);
+    var B = rotate(A, O, 120);
+    var Ap = rotate(A, O, 180);
+    var uC = unitFrom(O.x, O.y, C);
+    var uA = unitFrom(O.x, O.y, A);
+    var sx = uC.cos + uA.cos;
+    var sy = -(uC.sin + uA.sin); // screen direction of math unit sum
+    // unitFrom returns math cos/sin. Screen vector = (cos, -sin).
+    var sl = hypot(sx, sy);
+    var M = sl < 1e-9 ? null : { x: O.x + P1.r * sx / sl, y: O.y + P1.r * sy / sl };
+    return { O: O, A: A, B: B, Ap: Ap, C: C, M: M };
+  }
+
+  function page2Geom() {
+    var M = { x: P2.mx, y: P2.my };
+    var N = { x: P2.nx, y: P2.ny };
+    var O = { x: M.x + (N.x - M.x) * P2.tO, y: M.y + (N.y - M.y) * P2.tO };
+    var R = { x: M.x + (N.x - M.x) * P2.tR, y: M.y + (N.y - M.y) * P2.tR };
+    var r = hypot(O.x - R.x, O.y - R.y);
+    var dx = N.x - M.x, dy = N.y - M.y;
+    // Perpendicular direction used by GSP: (-dy, dx) of M->N.
+    var px = -dy, py = dx;
+    var plen = hypot(px, py) || 1;
+    px /= plen; py /= plen;
+    // variant 1 is the smaller line parameter, opposite the stored perpendicular direction.
+    var A = { x: O.x - px * r, y: O.y - py * r };
+    var B = rotate(A, O, -30);
+    var D33 = rotate(A, O, -15);
+    var D35 = onCircle(O.x, O.y, r, P2.dCos, P2.dSin);
+    var C = onCircle(O.x, O.y, r, P2.cCos, P2.cSin);
+    return { M: M, N: N, O: O, r: r, A: A, B: B, D33: D33, D35: D35, C: C };
+  }
+
+  function drawPage1() {
+    var g = page1Geom();
+    el("rect", { x: 0, y: 0, width: 1024, height: 768, fill: "#fff" });
+    circleStroke(g.O.x, g.O.y, P1.r, "#008000", 1);
+    line(g.O.x, g.O.y, g.A.x, g.A.y, "#000080", 2, false);
+    line(g.O.x, g.O.y, g.B.x, g.B.y, "#000080", 2, false);
+    line(g.O.x, g.O.y, g.Ap.x, g.Ap.y, "#000080", 2, true);
+    line(g.O.x, g.O.y, g.C.x, g.C.y, "#ff00ff", 2, false);
+
+    if (P1.showHidden && g.M) {
+      var end = clipRay(g.O.x, g.O.y, g.M.x, g.M.y);
+      if (end) line(g.O.x, g.O.y, end.x, end.y, "#ff8000", 2, false);
+      angleMarker(g.A, g.O, g.M, { scale: SCALE1, color: "#404040", width: 2, arrow: false });
+      angleMarker(g.M, g.O, g.C, { scale: SCALE1, color: "#404040", width: 2, arrow: false });
+    }
+
+    var alpha = angleMarker(g.Ap, g.O, g.C, { scale: SCALE1, color: "#ff0000", width: 2, arrow: true, labelParam: 0.8745311391499709 });
+
+    dot(g.O.x, g.O.y, 4, "#ff0000", true);
+    dot(g.A.x, g.A.y, 2.7, "#ff0000", true);
+    dot(g.B.x, g.B.y, 2.7, "#ff0000", false);
+    dot(g.Ap.x, g.Ap.y, 2.7, "#ff0000", false);
+    dot(g.C.x, g.C.y, 4, "#ff00ff", true);
+    dot(g.O.x, g.O.y, 4, "#ff0000", true);
+    if (P1.showHidden && g.M) dot(g.M.x, g.M.y, 2.7, "#ff8000", false);
+
+    pointLabel("A", g.A.x, g.A.y, 5, -8);
+    pointLabel("B", g.B.x, g.B.y, -17, -24);
+    pointLabel("A'", g.Ap.x, g.Ap.y, -31, -13);
+    pointLabel("C", g.C.x, g.C.y, -2, -27);
+    pointLabel("O", g.O.x, g.O.y, -10, 2);
+    if (P1.showHidden && g.M) pointLabel("M", g.M.x, g.M.y, 8, -14);
+    if (alpha && alpha.anchor) {
+      label("α", alpha.anchor.x - 17, alpha.anchor.y - 9 + 24 * 0.85, { anchor: "middle" });
+    }
+
+    var boc = smallerAngle(g.B, g.O, g.C);
+    var moc = g.M ? smallerAngle(g.M, g.O, g.C) : NaN;
+    label("Angle = " + fmt(boc) + "°", 48, 87.3, { family: "Arial", size: 18, weight: "normal" });
+    label("Angle = " + (isFinite(moc) ? fmt(moc) : "—") + "°", 49, 197.3, { family: "Arial", size: 18, weight: "normal" });
+    label("Angle = " + fmt(boc) + "°", 49, 224.3, { family: "Arial", size: 18, weight: "normal" });
+    label("(∠MOC + ∠BOC) = " + (isFinite(moc) ? fmt(moc + boc) : "—") + "°", 51, 247, { family: "sans-serif", size: 16, weight: "normal" });
+
+    button(10, 5, 66, P1.showHidden ? "隐藏对象" : "显示对象", "show1", P1.showHidden);
+  }
+
+  function drawPage2() {
+    var g = page2Geom();
+    el("rect", { x: 0, y: 0, width: 1024, height: 768, fill: "#fff" });
+
+    if (P2.showCircle) circleStroke(g.O.x, g.O.y, g.r, "#008000", 1.5);
+
+    var mn = clipLine(g.M.x, g.M.y, g.N.x, g.N.y);
+    if (mn) line(mn.x1, mn.y1, mn.x2, mn.y2, "#000080", 1.5, true);
+
+    function ray(p, color, width, dashed) {
+      var end = clipRay(g.O.x, g.O.y, p.x, p.y);
+      if (end) line(g.O.x, g.O.y, end.x, end.y, color, width, dashed);
+    }
+    ray(g.B, "#000080", 1.5, true);
+    ray(g.D33, "#ff8000", 1.5, false);
+    ray(g.D35, "#008000", 2, false);
+    ray(g.C, "#ff0000", 2, false);
+    ray(g.M, "#008000", 2, false);
+
+    var m20 = angleMarker(g.N, g.O, g.C, { scale: SCALE2, color: "#404040", width: 2, arrow: true, labelParam: 0.967288044102854 });
+    angleMarker(g.D33, g.O, g.D35, { scale: SCALE2, color: "#ff8000", width: 2, arrow: true });
+    ray(g.A, "#ff8000", 1.5, true);
+
+    dot(g.M.x, g.M.y, 2.7, "#ff0000", true);
+    dot(g.N.x, g.N.y, 2.7, "#ff0000", true);
+    dot(g.O.x, g.O.y, 4, "#ff0000", true);
+    dot(g.A.x, g.A.y, 2.7, "#ff0000", false);
+    dot(g.B.x, g.B.y, 2.7, "#ff0000", false);
+    dot(g.D33.x, g.D33.y, 2.7, "#ff0000", false);
+    dot(g.D35.x, g.D35.y, 4, "#ff0000", true);
+    dot(g.C.x, g.C.y, 4, "#ff0000", true);
+
+    pointLabel("M", g.M.x, g.M.y, -14, -1);
+    pointLabel("N", g.N.x, g.N.y, -8, -3);
+    pointLabel("O", g.O.x, g.O.y, -19, 3);
+    pointLabel("A", g.A.x, g.A.y, 3, -27);
+    pointLabel("B", g.B.x, g.B.y, 8, -25);
+    pointLabel("D", g.D33.x, g.D33.y, 6, -29);
+    pointLabel("D", g.D35.x, g.D35.y, -4, 5);
+    pointLabel("C", g.C.x, g.C.y, -14, 5);
+    if (m20 && m20.anchor) {
+      label("20t", m20.anchor.x - 16, m20.anchor.y - 26 + 24 * 0.85, { anchor: "middle" });
+    }
+    // Saved "15°" caption, fixed on the page.
+    label("15°", 492.74484, 434.80014, { family: "Arial", size: 16, weight: "normal" });
+
+    // Original animation and show-circle buttons sit above the visible page.
+    // They are placed in a visible row so they can be used on desktop and phone.
+    button(10, 5, 78, P2.animD ? "停止 (D)" : "动画点 (D)", "animD", P2.animD);
+    button(94, 5, 78, P2.animC ? "停止 (C)" : "动画点 (C)", "animC", P2.animC);
+    button(178, 5, 96, "系列2个动作", "series", P2.animD && P2.animC);
+    button(280, 5, 66, P2.showCircle ? "隐藏圆" : "显示圆", "showCircle", P2.showCircle);
+  }
+
+  function render() {
+    clear();
+    if (page === 1) drawPage1();
+    else drawPage2();
+    document.getElementById("tab1").classList.toggle("active", page === 1);
+    document.getElementById("tab2").classList.toggle("active", page === 2);
+  }
+
+  function svgPoint(evt) {
+    var pt = svg.createSVGPoint();
+    pt.x = evt.clientX;
+    pt.y = evt.clientY;
+    var ctm = svg.getScreenCTM();
+    if (!ctm) return { x: 0, y: 0 };
+    return pt.matrixTransform(ctm.inverse());
+  }
+
+  function hitButton(target) {
+    var n = target;
+    while (n && n !== svg) {
+      if (n.getAttribute && n.getAttribute("data-btn")) return n.getAttribute("data-btn");
+      n = n.parentNode;
+    }
+    return null;
+  }
+
+  function pressButton(id) {
+    if (id === "show1") P1.showHidden = !P1.showHidden;
+    else if (id === "showCircle") P2.showCircle = !P2.showCircle;
+    else if (id === "animD") P2.animD = !P2.animD;
+    else if (id === "animC") P2.animC = !P2.animC;
+    else if (id === "series") {
+      if (P2.animD && P2.animC) { P2.animD = false; P2.animC = false; }
+      else { P2.animD = true; P2.animC = true; }
+    }
+    render();
+  }
+
+  var drag = null;
+
+  function nearestDrag(p) {
+    var cands = [];
+    if (page === 1) {
+      var g = page1Geom();
+      cands = [
+        { id: "O", p: g.O },
+        { id: "A", p: g.A },
+        { id: "C", p: g.C }
+      ];
+    } else {
+      var h = page2Geom();
+      cands = [
+        { id: "M", p: h.M },
+        { id: "N", p: h.N },
+        { id: "O", p: h.O },
+        { id: "D", p: h.D35 },
+        { id: "C", p: h.C }
+      ];
+    }
+    var best = null, bestD = 22;
+    // convert 22 screen px to svg units
+    var ctm = svg.getScreenCTM();
+    var scale = ctm ? Math.hypot(ctm.a, ctm.b) : 1;
+    var limit = 22 / (scale || 1);
+    for (var i = 0; i < cands.length; i++) {
+      var d = hypot(p.x - cands[i].p.x, p.y - cands[i].p.y);
+      if (d < bestD && d <= limit) { bestD = d; best = cands[i].id; }
+    }
+    // Prefer a later candidate if distances tie closely: O is listed, fine.
+    return best;
+  }
+
+  svg.addEventListener("pointerdown", function (evt) {
+    var btn = hitButton(evt.target);
+    if (btn) {
+      pressButton(btn);
+      evt.preventDefault();
+      return;
+    }
+    var p = svgPoint(evt);
+    var id = nearestDrag(p);
+    if (!id) return;
+    drag = { id: id, pointer: evt.pointerId };
+    svg.setPointerCapture(evt.pointerId);
+    svg.classList.add("grabbing");
+    if (page === 2 && id === "D") P2.animD = false;
+    if (page === 2 && id === "C") P2.animC = false;
+    evt.preventDefault();
+  });
+
+  svg.addEventListener("pointermove", function (evt) {
+    if (!drag || evt.pointerId !== drag.pointer) return;
+    var p = svgPoint(evt);
+    if (page === 1) {
+      if (drag.id === "O") {
+        P1.ox = p.x; P1.oy = p.y;
+      } else if (drag.id === "A" || drag.id === "C") {
+        var u = unitFrom(P1.ox, P1.oy, p);
+        if (drag.id === "A") { P1.aCos = u.cos; P1.aSin = u.sin; }
+        else { P1.cCos = u.cos; P1.cSin = u.sin; }
+      }
+    } else {
+      var g = page2Geom();
+      if (drag.id === "M") { P2.mx = p.x; P2.my = p.y; }
+      else if (drag.id === "N") { P2.nx = p.x; P2.ny = p.y; }
+      else if (drag.id === "O") {
+        var dx = P2.nx - P2.mx, dy = P2.ny - P2.my;
+        var len2 = dx * dx + dy * dy;
+        if (len2 > 1e-8) P2.tO = ((p.x - P2.mx) * dx + (p.y - P2.my) * dy) / len2;
+      } else if (drag.id === "D" || drag.id === "C") {
+        var u2 = unitFrom(g.O.x, g.O.y, p);
+        if (drag.id === "D") { P2.dCos = u2.cos; P2.dSin = u2.sin; }
+        else { P2.cCos = u2.cos; P2.cSin = u2.sin; }
+      }
+    }
+    render();
+    evt.preventDefault();
+  });
+
+  function endDrag(evt) {
+    if (!drag || (evt && evt.pointerId !== drag.pointer)) return;
+    drag = null;
+    svg.classList.remove("grabbing");
+  }
+  svg.addEventListener("pointerup", endDrag);
+  svg.addEventListener("pointercancel", endDrag);
+
+  document.getElementById("tab1").addEventListener("click", function () { page = 1; render(); });
+  document.getElementById("tab2").addEventListener("click", function () { page = 2; render(); });
+  document.getElementById("reset").addEventListener("click", function () {
+    P1 = clone(INIT1);
+    P2 = clone(INIT2);
+    render();
+  });
+
+  var last = performance.now();
+  function tick(now) {
+    var dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+    last = now;
+    var changed = false;
+    if (P2.animD || P2.animC) {
+      // Forward increases the mathematical angle: counterclockwise on screen.
+      // Revolutions per second = speed / 48, from GSP speed scale (speed/24) * 1/2.
+      if (P2.animD && !(drag && drag.id === "D")) {
+        var a = Math.atan2(P2.dSin, P2.dCos) + dt * (1.8 / 48) * 2 * Math.PI;
+        P2.dCos = Math.cos(a); P2.dSin = Math.sin(a);
+        changed = true;
+      }
+      if (P2.animC && !(drag && drag.id === "C")) {
+        var b = Math.atan2(P2.cSin, P2.cCos) + dt * (4.8 / 48) * 2 * Math.PI;
+        P2.cCos = Math.cos(b); P2.cSin = Math.sin(b);
+        changed = true;
+      }
+      if (changed && page === 2) render();
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  window.__gsp = {
+    state: function () {
+      var g1 = page1Geom();
+      var g2 = page2Geom();
+      var boc = smallerAngle(g1.B, g1.O, g1.C);
+      var moc = g1.M ? smallerAngle(g1.M, g1.O, g1.C) : null;
+      return {
+        page: page,
+        p1: clone(P1),
+        p2: clone(P2),
+        angles: { boc: boc, moc: moc, sum: moc == null ? null : moc + boc },
+        g1: g1,
+        g2: g2
+      };
+    },
+    setPage: function (n) { page = n; render(); },
+    press: pressButton
+  };
+
+  render();
+})();
+</script>
+</body>
+</html>
